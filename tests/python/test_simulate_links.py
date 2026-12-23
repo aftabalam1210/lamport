@@ -114,9 +114,8 @@ def test_layerwise_credit_is_kept_alone() -> None:
 
 def test_a_slow_link_queues_as_load_rises() -> None:
     """On a paired layout over a slow link, the delay hand-off stays flat with load while the
-    queued link's P99 hand-off grows: the link becomes the bottleneck. (The analytic rate
-    ignores the link; at it the decode machine's lanes would carry four times their
-    bandwidth, so these loads are fractions of it: 8%, 40% and 80% of the lanes.)"""
+    queued link's P99 hand-off grows: the link becomes the bottleneck. The analytic rate stays
+    within the decode machine's lanes; these loads are 8%, 40% and 80% of those lanes."""
     hs = disagg.HeteroSizer(LLAMA8, H100X8, SN40L8, CODE, link=(10e-6, 2e9),
                             ttft_target_s=2.0, tpot_target_s=0.05)  # fmt: skip
     lay = hs.paired(2, 2)

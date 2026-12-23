@@ -35,7 +35,14 @@ def test_paired_layout_is_consistent(paired: dict[str, object]) -> None:
     # Each pool stays on its own machine.
     assert n_p * pre["devices"] <= 8 and n_d * dec["devices"] <= 8
     assert lay["devices_used"] == n_p * pre["devices"] + n_d * dec["devices"]
-    assert lay["requests_per_s"] == pytest.approx(min(n_p * pre["rate"], n_d * dec["rate"]))
+    pools_rate = min(n_p * pre["rate"], n_d * dec["rate"])
+    # Link queueing lowers the analytic rate slightly at 50 GB/s; it never exceeds the pools
+    # or either end's lanes.
+    assert lay["requests_per_s"] <= pools_rate + 1e-9
+    assert lay["requests_per_s"] == pytest.approx(pools_rate, rel=0.02)
+    per_req = r["link"]["kv_bytes_per_request"]
+    assert lay["requests_per_s"] <= n_p * pre["devices"] * LINK[1] / per_req + 1e-9
+    assert lay["requests_per_s"] <= n_d * dec["devices"] * LINK[1] / per_req + 1e-9
     # Neither pool keeps an instance it doesn't need.
     assert (n_p - 1) * pre["rate"] < lay["requests_per_s"]
     assert (n_d - 1) * dec["rate"] < lay["requests_per_s"]
@@ -145,7 +152,8 @@ def test_the_link_caps_a_paired_layout(tmp_path: Path) -> None:
     lay = free.paired(2, 2)
     assert lay is not None and not lay.link_bound
     pools = min(lay.instances[k] * lay.pools[k].rate for k in ("prefill", "decode"))
-    assert lay.requests_per_s == pytest.approx(pools)
+    assert lay.requests_per_s <= pools + 1e-9
+    assert lay.requests_per_s == pytest.approx(pools, rel=0.02)
     assert free.link_capacity_for() == LINK[1] * min(free.prefill.n, free.decode.n)
 
     cap = 0.5 * pools * free.kv_bytes_per_request()  # half what the pools could send
@@ -153,7 +161,9 @@ def test_the_link_caps_a_paired_layout(tmp_path: Path) -> None:
                                ttft_target_s=0.3, tpot_target_s=0.02)  # fmt: skip
     capped = tight.paired(2, 2)
     assert capped is not None and capped.link_bound
-    assert capped.requests_per_s == pytest.approx(cap / tight.kv_bytes_per_request())
+    cap_rate = cap / tight.kv_bytes_per_request()
+    assert capped.requests_per_s <= cap_rate + 1e-9
+    assert capped.requests_per_s == pytest.approx(cap_rate, rel=0.05)
     result = tight.run()
     assert result["link"]["capacity_source"] == "given"
     assert "the link binds" in disagg.hetero_report(result)
@@ -211,3 +221,32 @@ def test_a_given_link_limits_the_mix() -> None:
         opt["machines"]["prefill"] * slow.prefill.n, opt["machines"]["decode"] * slow.decode.n
     )
     assert lanes * per >= 40 * per * (1 - 1e-9)  # enough machines on each side for the KV
+
+
+def test_paired_rate_respects_lanes_and_queues() -> None:
+    """On a slow link (2 GB/s per device), every paired layout stays within both ends' lane
+    bounds and includes link queueing in TTFT; at 50 GB/s the rate stays within a few percent
+    of the un-queued pool rate."""
+    slow = disagg.HeteroSizer(LLAMA8, H100X8, SN40L8, WORKLOAD, link=(10e-6, 2e9),
+                              ttft_target_s=0.3, tpot_target_s=0.02)  # fmt: skip
+    for p in slow.prefill.sizes():
+        for d in slow.decode.sizes():
+            lay = slow.paired(p, d)
+            if lay is None:
+                continue
+            send_cap = slow.lane_rate(lay.instances["prefill"] * p)
+            recv_cap = slow.lane_rate(lay.instances["decode"] * d)
+            assert lay.requests_per_s < min(send_cap, recv_cap)
+            assert lay.link_bound
+            assert lay.pools["prefill"].ttft_s is not None
+            assert lay.pools["prefill"].ttft_s <= 0.3 + 1e-9
+            assert "link wait" in lay.pools["prefill"].detail
+
+    fast = disagg.HeteroSizer(LLAMA8, H100X8, SN40L8, WORKLOAD, link=LINK,
+                              ttft_target_s=0.3, tpot_target_s=0.02)  # fmt: skip
+    lay = fast.paired(2, 2)
+    assert lay is not None and not lay.link_bound
+    pools = min(lay.instances[k] * lay.pools[k].rate for k in ("prefill", "decode"))
+    assert lay.requests_per_s == pytest.approx(pools, rel=0.02)
+    assert lay.requests_per_s <= fast.lane_rate(lay.instances["prefill"] * 2)
+    assert lay.requests_per_s <= fast.lane_rate(lay.instances["decode"] * 2)
